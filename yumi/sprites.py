@@ -77,6 +77,12 @@ class Meta:
                     if hat.get(part) and (od / hat[part]).is_file():
                         self.names[key] = f"outfits/{outfit}/{hat[part]}"
                         self.paths[key] = od / hat[part]
+                tail = hat.get('tail')
+                if tail and tail.get('img') and (od / tail['img']).is_file():
+                    self.names['hat:tail'] = f"outfits/{outfit}/{tail['img']}"
+                    self.paths['hat:tail'] = od / tail['img']
+                    if tail.get('fw'):
+                        self.fw['hat:tail'] = tail['fw']
             fl = self.fx.get('fliers')
             if fl and (od / fl['img']).is_file():
                 key = f"acc:{Path(fl['img']).stem}"

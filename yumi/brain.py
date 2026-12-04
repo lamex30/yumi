@@ -215,6 +215,7 @@ class Brain(Extras):
         self.S = max(1, int(scale))
         self.P = UI_PX * self.S          # one interface pixel on screen
         self.swing = Spring(0)          # held: legs trail behind the motion, then swing back
+        self.hat_swing = Spring(0)      # drooping hat tail: lags behind drag/movement (-100..+100)
         self.pile_cx = 0.0
         self.W, self.H = 1920, 1080
         self.now = now
@@ -1095,6 +1096,10 @@ class Brain(Extras):
             self.held_v *= math.exp(-dt * 9)
             self.swing.to(max(-1.0, min(1.0, -self.held_v / 500.0)), 7.0, 0.1)
             moving |= self.swing.step(dt)
+            self.hat_swing.to(max(-100.0, min(100.0, -self.held_v / 3.4)), 7.5, 0.32)
+        else:
+            self.hat_swing.to(max(-85.0, min(85.0, -self.x.v / 5.5)), 7.5, 0.36)
+        moving |= self.hat_swing.step(dt)
         if self.pile and not self.sleeping:
             sx, sy = self.seat()
             if abs(self.x.t - sx) > 0.5 or abs(self.y.t - sy) > 0.5:
@@ -1161,6 +1166,7 @@ class Brain(Extras):
 
     def fps(self):
         if self.mode == 'held' or self.x.v or self.y.v or self.yoff.v or self.pile_t.v or self.radial_t.v \
+                or self.hat_swing.v \
                 or self.pile and any(0.01 < v < 0.99 for v in self.pull_v.values()):
             return 60
         if self.moth.visible() and self.moth.state in ('wander', 'emerge', 'hide'):
@@ -1249,16 +1255,17 @@ class Brain(Extras):
         if self.pipette and pose in ('stand', 'hover'):
             # held in the sleeve on the viewer's left, tip down and a little outwards
             ops.append(('spr', 'prop:eyedropper', 0, bx - 2 * S, by + 108 * S, 1.0, 0.3, 11, 50))
-        ops += self.hat_ops('hat', bx, by)
+        ops += self.hat_ops('hat', bx, by, pose, i)
         ant = cfg.get('antennae', 'normal') if pose != 'stand' else 'normal'
         speed = 2 if self.beat > 0.05 else 4
         af = SEQ[int(t * 8 / speed) % 8]
+        hdx, hdy, hang = self.hat_head_pose(pose, i)
         for n, droop in (('antenna_left', 0.5), ('antenna_right', -0.5)):
             if ant == 'droop':
                 ops.append(self.rig_part(n, 2, bx, by, droop))
             else:
-                ops.append(self.rig_part(n, af, bx, by))
-        ops += self.hat_ops('hat:front', bx, by)      # the lips of the slits, over her antennae
+                ops.append(self.rig_part(n, af, bx + hdx * S, by + hdy * S, hang))
+        ops += self.hat_ops('hat:front', bx, by, pose, i)      # the lips of the slits, over her antennae
         return ops
 
     def moth_ops(self):

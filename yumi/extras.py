@@ -184,14 +184,43 @@ class Extras:
             return [('spr', key, 0, bx, by, 1.0, 0.0, 0, 0)]
         return []
 
-    def hat_ops(self, key, bx, by):
-        """an outfit's hat, body-local x/y from outfit.json; her antennae poke out of its slits"""
+    def hat_head_pose(self, pose, pose_i):
+        """(dx, dy, angle) of her head when tilted during held drag frames."""
+        if pose == 'held':
+            return {
+                0: (0.0, 0.0, 0.115),
+                1: (1.5, 0.5, 0.025),
+                2: (3.0, 1.0, -0.055),
+            }.get(pose_i, (0.0, 0.0, 0.0))
+        return (0.0, 0.0, 0.0)
+
+    def hat_ops(self, key, bx, by, pose='stand', pose_i=0):
+        """an outfit's hat, body-local x/y from outfit.json; her antennae poke out of its slits.
+        Supports an optional multi-frame swinging tail (`hat:tail`) and head-tilt tracking when held."""
         # always there, even without a hat: while one outfit fades into another, the window
         # draws the old outfit's hat from this op (a key with no sprite is simply skipped)
         hat = self.meta.fx.get('hat') or {}
         S = self.S
-        return [('spr', key, 0, round(bx + hat.get('x', 0) * S), round(by + hat.get('y', 0) * S),
-                 1.0, 0.0, 0, 0)]
+        hdx, hdy, angle = self.hat_head_pose(pose, pose_i)
+        ops = []
+        if key == 'hat' and 'hat:tail' in self.meta.names:
+            tail = hat.get('tail') or {}
+            nf = max(1, int(tail.get('frames', 1)))
+            # hat_swing.x is in [-100, +100]; map cleanly onto [0 .. nf-1]
+            norm = max(-1.0, min(1.0, self.hat_swing.x / 100.0))
+            fr = int(round((norm + 1.0) * 0.5 * (nf - 1)))
+            fr = max(0, min(nf - 1, fr))
+            tpiv = tail.get('pivot') or (0, 0)
+            ops.append(('spr', 'hat:tail', fr,
+                        round(bx + (tail.get('x', 0) + hdx) * S),
+                        round(by + (tail.get('y', 0) + hdy) * S),
+                        1.0, angle, tpiv[0], tpiv[1]))
+        piv = hat.get('pivot') or (0, 0)
+        ops.append(('spr', key, 0,
+                    round(bx + (hat.get('x', 0) + hdx) * S),
+                    round(by + (hat.get('y', 0) + hdy) * S),
+                    1.0, angle, piv[0], piv[1]))
+        return ops
 
     def extras_ops(self, pose, ix, iy, bx, by):
         S, now = self.S, self.now
