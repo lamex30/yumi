@@ -33,9 +33,11 @@ import gi  # noqa: E402
 gi.require_version('Gtk', '4.0')
 gi.require_version('Gdk', '4.0')
 gi.require_version('GdkPixbuf', '2.0')
+gi.require_version('Gsk', '4.0')
+gi.require_version('Graphene', '1.0')
 gi.require_foreign('cairo')
 import cairo  # noqa: E402
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gtk  # noqa: E402
 try:
     gi.require_version('Gtk4LayerShell', '1.0')
     from gi.repository import Gtk4LayerShell as LayerShell
@@ -58,9 +60,43 @@ FADE = 0.6          # s of crossfade when the wallpaper palette changes
 
 
 # ---------------------------------------------------------------------------------------------
-# sprites as cairo surfaces, recolored to the wallpaper
+# sprites as GPU-ready Gdk.MemoryTexture frames, recolored to the wallpaper
+
+CAIRO_FMT = (Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED if sys.byteorder == 'little'
+             else Gdk.MemoryFormat.A8R8G8B8_PREMULTIPLIED)
+
+
+def _surface_to_texture(s):
+    s.flush()
+    return Gdk.MemoryTexture.new(s.get_width(), s.get_height(), CAIRO_FMT,
+                                 GLib.Bytes.new(bytes(s.get_data())), s.get_stride())
+
+
+def _slice_frames(s, fw):
+    s.flush()
+    w, h, stride = s.get_width(), s.get_height(), s.get_stride()
+    if fw <= 0 or fw >= w:
+        return [Gdk.MemoryTexture.new(w, h, CAIRO_FMT,
+                                      GLib.Bytes.new(bytes(s.get_data())), stride)]
+    mv = memoryview(s.get_data()).cast('B')
+    row_bytes = fw * 4
+    frames = []
+    for fr in range(w // fw):
+        off = fr * row_bytes
+        buf = bytearray(row_bytes * h)
+        for y in range(h):
+            src = y * stride + off
+            dst = y * row_bytes
+            buf[dst:dst + row_bytes] = mv[src:src + row_bytes]
+        frames.append(Gdk.MemoryTexture.new(fw, h, CAIRO_FMT,
+                                            GLib.Bytes.new(bytes(buf)), row_bytes))
+    return frames
+
 
 def load_surfaces(meta, delta):
+    fw_map = {n: p['w'] for n, p in meta.rig['parts'].items()}
+    fw_map['moth'] = meta.moth['w']
+    fw_map.update(meta.fw)
     out = {}
     for key in meta.names:
         try:
@@ -71,13 +107,14 @@ def load_surfaces(meta, delta):
             s.flush()
             recolor_bgra(s.get_data(), delta, keep=meta.keep)
             s.mark_dirty()
-        out[key] = s
+        out[key] = _slice_frames(s, fw_map.get(key, s.get_width()))
     return out
 
 
 class Painter:
-    """draws Brain ops with cairo; the interface is pixel art: rectangles from yumi.pixui and
-    text from the built-in pixel font (yumi.pixfont), scaled up by whole interface pixels"""
+    """draws Brain ops with Gtk.Snapshot (GPU GSK scene graph); the interface is pixel art:
+    rectangles from yumi.pixui and text from the built-in pixel font (yumi.pixfont), scaled
+    up by whole interface pixels with nearest-neighbor filtering"""
 
     LINE = 11            # text line height in interface pixels
 
@@ -89,10 +126,16 @@ class Painter:
         self.old = None
         self.old_meta = None
         self.fade_from = 0.0
+        self._rgba_cache = {}
+        self._hex_cache = {}
+        self._rect = Graphene.Rect()
+        self._pt = Graphene.Point()
+        self._has_scaled = hasattr(Gtk.Snapshot, 'append_scaled_texture')
         self.set_palette(None)
         self.set_meta(meta)
         self.msize = {}
         self.texts = {}
+        self.pieces = {}
         self.thumbs = {}
 
     def set_meta(self, meta):
@@ -107,13 +150,35 @@ class Painter:
     def set_palette(self, pal):
         self.col = ui_colors(pal)
         self.sh = pixui.shades(self.col)
+        self._rgba_cache = {}
         self.texts = {}
+        self.pieces = {}
 
     def rgba(self, key, a=1.0):
         if key == 'ink':
             key = 'line'
         r, g, b = self.sh.get(key) or self.col.get(key, (1, 0, 1))
         return r, g, b, a
+
+    def gdk_rgba(self, key, a=1.0):
+        ckey = (key, a)
+        c = self._rgba_cache.get(ckey)
+        if c is None:
+            r, g, b, al = self.rgba(key, a)
+            c = Gdk.RGBA()
+            c.red, c.green, c.blue, c.alpha = r, g, b, al
+            self._rgba_cache[ckey] = c
+        return c
+
+    def hex_rgba(self, hexc):
+        c = self._hex_cache.get(hexc)
+        if c is None:
+            c = Gdk.RGBA()
+            c.parse(hexc)
+            self._hex_cache[hexc] = c
+            if len(self._hex_cache) > 128:
+                self._hex_cache.pop(next(iter(self._hex_cache)))
+        return c
 
     def swap(self, surfaces, now, old_meta=None):
         if self.surf:
@@ -137,11 +202,7 @@ class Painter:
             out.append(o)
         return out
 
-    def paint(self, cr, ops, now):
-        cr.set_operator(cairo.OPERATOR_SOURCE)
-        cr.set_source_rgba(0, 0, 0, 0)
-        cr.paint()
-        cr.set_operator(cairo.OPERATOR_OVER)
+    def snapshot(self, snap, ops, now):
         fade = None
         if self.old is not None:
             t = (now - self.fade_from) / FADE
@@ -149,118 +210,177 @@ class Painter:
                 self.old = None
             else:
                 fade = t
-        self.draw_ops(cr, ops, self.surf)
+        self.draw_ops(snap, ops, self.surf)
         if fade is not None:
-            cr.push_group()
-            self.draw_ops(cr, self.old_ops(ops), self.old)
-            cr.pop_group_to_source()
-            cr.paint_with_alpha(1 - fade)
+            snap.push_opacity(1 - fade)
+            self.draw_ops(snap, self.old_ops(ops), self.old)
+            snap.pop()
 
-    def text_surface(self, text, color):
-        """the text at 1 font pixel per pixel (built from the pixel font), cached"""
+    def text_texture(self, text, color):
+        """the text at 1 font pixel per pixel (built from the pixel font), cached as a texture"""
         key = (text, color)
-        s = self.texts.get(key)
-        if s is None:
+        tex = self.texts.get(key)
+        if tex is None:
             s = cairo.ImageSurface(cairo.FORMAT_ARGB32, pixfont.width(text) + 1, self.LINE)
             c = cairo.Context(s)
             c.set_source_rgba(*self.rgba(color))
             for x, y, w in pixfont.runs(text):
                 c.rectangle(x, y + 1, w, 1)
             c.fill()
-            s.flush()
-            self.texts[key] = s
+            tex = _surface_to_texture(s)
+            self.texts[key] = tex
             if len(self.texts) > 600:
                 self.texts.pop(next(iter(self.texts)))
-        return s
+        return tex
 
-    def rects(self, cr, rects):
+    def piece_texture(self, key, w, h, make_rects):
+        """tiny 1-UI-pixel-per-pixel texture for repeated pixel shapes (circles, icons), cached"""
+        tex = self.pieces.get(key)
+        if tex is None:
+            s = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+            c = cairo.Context(s)
+            for rx, ry, rw, rh, col, a in make_rects():
+                if rw > 0 and rh > 0:
+                    c.set_source_rgba(*self.rgba(col, a))
+                    c.rectangle(rx, ry, rw, rh)
+                    c.fill()
+            tex = _surface_to_texture(s)
+            self.pieces[key] = tex
+            if len(self.pieces) > 256:
+                self.pieces.pop(next(iter(self.pieces)))
+        return tex
+
+    def rects(self, snap, rects):
+        rect = self._rect
         for x, y, w, h, col, a in rects:
             if w > 0 and h > 0:
-                cr.set_source_rgba(*self.rgba(col, a))
-                cr.rectangle(x, y, w, h)
-                cr.fill()
+                snap.append_color(self.gdk_rgba(col, a), rect.init(x, y, w, h))
 
-    def draw_ops(self, cr, ops, surf):
+    def _append_pixel_tex(self, snap, tex, x, y, w, h):
+        rect = self._rect.init(x, y, w, h)
+        if self._has_scaled:
+            snap.append_scaled_texture(tex, Gsk.ScalingFilter.NEAREST, rect)
+        else:
+            snap.append_texture(tex, rect)
+
+    def draw_ops(self, snap, ops, surf):
         S, P = self.S, self.P
+        rect = self._rect
+        pt = self._pt
         for op in ops:
             k = op[0]
             if k == 'spr':
                 _, key, fr, x, y, alpha, angle, px, py = op
-                s = surf.get(key)
-                if s is None:
+                frames = surf.get(key)
+                if not frames or fr < 0 or fr >= len(frames):
                     continue
-                fw = self.fw.get(key, s.get_width())
-                cr.save()
-                cr.translate(round(x), round(y))
-                if angle:
-                    cr.translate(px * S, py * S)
-                    cr.rotate(angle)
-                    cr.translate(-px * S, -py * S)
-                cr.scale(S, S)
-                cr.rectangle(0, 0, fw, s.get_height())
-                cr.clip()
-                cr.set_source_surface(s, -fr * fw, 0)
-                cr.get_source().set_filter(cairo.FILTER_NEAREST)
+                tex = frames[fr]
+                w, h = tex.get_width() * S, tex.get_height() * S
+                rx, ry = round(x), round(y)
                 if alpha < 1:
-                    cr.paint_with_alpha(alpha)
+                    snap.push_opacity(alpha)
+                if angle:
+                    snap.save()
+                    snap.translate(pt.init(rx + px * S, ry + py * S))
+                    snap.rotate(math.degrees(angle))
+                    snap.translate(pt.init(-px * S, -py * S))
+                    self._append_pixel_tex(snap, tex, 0, 0, w, h)
+                    snap.restore()
                 else:
-                    cr.paint()
-                cr.restore()
+                    self._append_pixel_tex(snap, tex, rx, ry, w, h)
+                if alpha < 1:
+                    snap.pop()
             elif k == 'group':                         # drawn whole, then see-through as one
-                cr.push_group()
-                self.draw_ops(cr, op[2], surf)
-                cr.pop_group_to_source()
-                cr.paint_with_alpha(op[1])
-            elif k in ('panel', 'tail', 'switch', 'bar', 'icon', 'circle', 'hollow'):
-                self.rects(cr, pixui.expand(op, P))
+                snap.push_opacity(op[1])
+                self.draw_ops(snap, op[2], surf)
+                snap.pop()
+            elif k == 'circle':
+                _, x, y, d = op[:4]
+                hot = op[4] if len(op) > 4 else False
+                n = max(5, int(round(d / P)))
+                tex = self.piece_texture(('circle', n, hot), n, n, lambda: pixui.circle(0, 0, n, 1, hot))
+                self._append_pixel_tex(snap, tex, int(round(x / P)) * P, int(round(y / P)) * P, n * P, n * P)
+            elif k == 'hollow':
+                _, x, y, d = op
+                n = max(5, int(round(d / P)))
+                tex = self.piece_texture(('hollow', n), n, n, lambda: pixui.hollow(0, 0, n, 1))
+                self._append_pixel_tex(snap, tex, int(round(x / P)) * P, int(round(y / P)) * P, n * P, n * P)
+            elif k == 'icon':
+                _, name, x, y, color = op[:5]
+                mult = op[5] if len(op) > 5 else 1
+                step = P * mult
+                g = pixui.ICONS.get(name)
+                if g:
+                    tex = self.piece_texture(('icon', name, color), len(g[0]), len(g),
+                                             lambda: pixui.icon(name, 0, 0, 1, color))
+                    self._append_pixel_tex(snap, tex, int(round(x / step)) * step,
+                                           int(round(y / step)) * step,
+                                           tex.get_width() * step, tex.get_height() * step)
+            elif k in ('panel', 'tail', 'switch', 'bar'):
+                self.rects(snap, pixui.expand(op, P))
             elif k == 'rect':
                 _, x, y, w, h, fill, a = op
-                cr.set_source_rgba(*self.rgba(fill, a))
-                cr.rectangle(round(x), round(y), round(w), round(h))
-                cr.fill()
+                rw, rh = round(w), round(h)
+                if rw > 0 and rh > 0:
+                    snap.append_color(self.gdk_rgba(fill, a), rect.init(round(x), round(y), rw, rh))
             elif k == 'text':
                 _, x, y, text, color = op[:5]
                 mult = op[5] if len(op) > 5 else 1
-                s = self.text_surface(text, color)
-                cr.save()
-                cr.translate(int(round(x / P)) * P, int(round(y / P)) * P)
-                cr.scale(P * mult, P * mult)
-                cr.set_source_surface(s, 0, 0)
-                cr.get_source().set_filter(cairo.FILTER_NEAREST)
-                cr.paint()
-                cr.restore()
+                tex = self.text_texture(text, color)
+                scale = P * mult
+                self._append_pixel_tex(snap, tex, int(round(x / P)) * P, int(round(y / P)) * P,
+                                       tex.get_width() * scale, tex.get_height() * scale)
             elif k == 'chip':
                 _, x, y, w, h, hexc = op
-                rgb = Gdk.RGBA()
-                rgb.parse(hexc)
-                cr.set_source_rgba(rgb.red, rgb.green, rgb.blue, 1)
-                cr.rectangle(round(x) + P, round(y) + P, round(w) - 2 * P, round(h) - 2 * P)
-                cr.fill()
-                self.rects(cr, pixui.chip(x, y, w, h, P))
+                cw, ch = round(w) - 2 * P, round(h) - 2 * P
+                if cw > 0 and ch > 0:
+                    snap.append_color(self.hex_rgba(hexc), rect.init(round(x) + P, round(y) + P, cw, ch))
+                self.rects(snap, pixui.chip(x, y, w, h, P))
             elif k == 'thumb':
                 _, path, x, y, w, h = op
-                self.thumb(cr, path, x, y, w, h)
+                self.thumb(snap, path, x, y, w, h)
 
-    def thumb(self, cr, path, x, y, w, h):
+    def thumb(self, snap, path, x, y, w, h):
         key = (path, int(w), int(h))
-        pb = self.thumbs.get(key)
-        if pb is None and key not in self.thumbs:
+        tex = self.thumbs.get(key)
+        if tex is None and key not in self.thumbs:
             try:
                 pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, int(w), int(h), True)
+                tex = Gdk.Texture.new_for_pixbuf(pb)
             except GLib.Error:
-                pb = None
-            self.thumbs[key] = pb
+                tex = None
+            self.thumbs[key] = tex
             if len(self.thumbs) > 64:
                 self.thumbs.pop(next(iter(self.thumbs)))
-        if pb is None:
+        if tex is None:
             return
-        tx = round(x + (w - pb.get_width()) / 2)
-        ty = round(y + (h - pb.get_height()) / 2)
-        Gdk.cairo_set_source_pixbuf(cr, pb, tx, ty)
-        cr.paint()
+        tw, th = tex.get_width(), tex.get_height()
+        tx = round(x + (w - tw) / 2)
+        ty = round(y + (h - th) / 2)
+        snap.append_texture(tex, self._rect.init(tx, ty, tw, th))
 
 
 # ---------------------------------------------------------------------------------------------
+
+class Canvas(Gtk.Widget):
+    """lightweight GPU-backed canvas: draws ops via Gtk.Snapshot (no fullscreen Cairo surface)"""
+
+    def __init__(self, overlay):
+        super().__init__()
+        self.overlay = overlay
+        self._size = (0, 0)
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+
+    def do_size_allocate(self, width, height, baseline):
+        Gtk.Widget.do_size_allocate(self, width, height, baseline)
+        if (width, height) != self._size:
+            self._size = (width, height)
+            self.overlay.on_resize(self, width, height)
+
+    def do_snapshot(self, snapshot):
+        self.overlay.draw(snapshot)
+
 
 class Overlay(Gtk.ApplicationWindow):
     """one transparent layer-shell (or X11 override-redirect) window per screen; she lives on one of them (app.active), the
@@ -287,15 +407,13 @@ class Overlay(Gtk.ApplicationWindow):
             self.init_layer(monitor)
         self.keyboard = 'none'
 
-        self.area = Gtk.DrawingArea()
-        self.area.set_draw_func(self.draw)
-        self.area.connect('resize', self.on_resize)
+        self.area = Canvas(self)
         self.set_child(self.area)
         self.last_region = None
 
         motion = Gtk.EventControllerMotion()
-        motion.connect('motion', lambda _c, x, y: self.app.ev(lambda b: b.motion(x, y)))
-        motion.connect('enter', lambda _c, x, y: self.app.ev(lambda b: b.motion(x, y)))
+        motion.connect('motion', lambda _c, x, y: self.app.ev_coalesced(lambda b: b.motion(x, y)))
+        motion.connect('enter', lambda _c, x, y: self.app.ev_coalesced(lambda b: b.motion(x, y)))
         motion.connect('leave', lambda _c: self.app.ev(lambda b: b.leave()))
         self.area.add_controller(motion)
 
@@ -433,7 +551,7 @@ class Overlay(Gtk.ApplicationWindow):
 
     def on_dnd_motion(self, _t, x, y):
         ok = self.app.brain.dnd_motion(x, y)
-        self.app.kick()
+        self.app.schedule_frame()
         return Gdk.DragAction.COPY if ok else Gdk.DragAction(0)
 
     def on_drop(self, _t, value, x, y):
@@ -449,7 +567,7 @@ class Overlay(Gtk.ApplicationWindow):
     def on_resize(self, _a, w, h):
         if self.app.active is self:
             self.app.brain.resize(w, h)
-            self.app.kick()
+            self.app.schedule_frame(force=True)
 
     def update_input(self):
         surface = self.get_surface()
@@ -466,18 +584,25 @@ class Overlay(Gtk.ApplicationWindow):
                 region.union(cairo.RectangleInt(x, y, w, h))
         surface.set_input_region(region)
 
-    def draw(self, _area, cr, _w, _h):
+    def draw(self, snap):
         app = self.app
         act = app.active
+        translated = False
         if act is self:
             ops = app.ops
         elif act is not None and app.brain.mode == 'held':
             ops = app.ops                          # being carried over: show her on this screen too
-            cr.translate(act.ox - self.ox, act.oy - self.oy)
+            snap.save()
+            pt = Graphene.Point()
+            pt.init(act.ox - self.ox, act.oy - self.oy)
+            snap.translate(pt)
+            translated = True
         else:
             ops = []
         self.drew = bool(ops)
-        app.painter.paint(cr, ops, app.brain.now)
+        app.painter.snapshot(snap, ops, app.brain.now)
+        if translated:
+            snap.restore()
 
 
 # GTK paints every window with the theme (USER priority); ours goes one above it.
@@ -531,7 +656,7 @@ class App(Gtk.Application):
             'wifi': lambda ssid: self.ev(lambda b: b.world('wifi_on', ssid=ssid) if ssid else b.world('wifi_off')),
             'dnd': lambda on: self.ev(lambda b: b.set_sleep(on)),
             'music': lambda on: self.ev(lambda b: b.world('music', playing=on)),
-            'beat': lambda v: self.ev(lambda b: b.world('beat', level=v)),
+            'beat': self.on_beat,
             'idle': lambda kind: self.ev(lambda b: b.idle_event(kind)),
             'palette': self.on_palette,
             'caps': self.on_caps,
@@ -554,6 +679,9 @@ class App(Gtk.Application):
         self.queue = jobs.Queue(self.job_progress, self.job_done, self.job_start)
         self.ops = []
         self.timer = None
+        self.tick = None
+        self.pending_frame = 0
+        self._force_draw = True
         self.hold()                                  # keep running without a mapped window too
         GLib.timeout_add(1500, lambda: self.ev(lambda b: b.say('hello')) and False)
 
@@ -652,7 +780,9 @@ class App(Gtk.Application):
         """she lives on this screen from now on"""
         if win is self.active:
             return
+        self._clear_tick()
         self.active = win
+        self._force_draw = True
         if remember:
             self.state['monitor'] = win.name
             self.state.save()
@@ -691,13 +821,55 @@ class App(Gtk.Application):
             self.quit()
 
     # ---- the loop: every event and every frame goes through here
+    def _clear_timer(self):
+        if self.timer:
+            GLib.source_remove(self.timer[0])
+            self.timer = None
+
+    def _clear_tick(self):
+        if self.tick:
+            win, tid = self.tick
+            self.tick = None
+            try:
+                win.remove_tick_callback(tid)
+            except Exception:
+                pass
+
     def ev(self, fn=None):
         if fn:
             fn(self.brain)
         self.kick()
 
+    def ev_coalesced(self, fn=None):
+        if fn:
+            fn(self.brain)
+        self.schedule_frame()
+
+    def on_beat(self, level):
+        b = self.brain
+        was = b.beat
+        b.world('beat', level=level)
+        if b.mode == 'docked' and not b.sleeping and b.visible() and (b.beat > 0.05 or was > 0.05):
+            self.schedule_frame()
+
+    def schedule_frame(self, force=False):
+        if force:
+            self._force_draw = True
+        if self.tick is not None:
+            return
+        if not self.pending_frame:
+            self.pending_frame = GLib.idle_add(self._on_idle_frame)
+
+    def _on_idle_frame(self):
+        self.pending_frame = 0
+        self.frame()
+        return False
+
     def kick(self):
         """run a frame now and make sure the timer keeps running at the brain's pace"""
+        if self.pending_frame:
+            GLib.source_remove(self.pending_frame)
+            self.pending_frame = 0
         self.frame()
 
     def frame(self):
@@ -706,24 +878,42 @@ class App(Gtk.Application):
         self.handle_requests()
         if self.voice_proc and (not b.bubble or b.bubble.get('id') != self.voice_id):
             self.hush()                              # the bubble went away: so does her voice
-        self.ops = b.scene()
+        prev_ops = self.ops
+        new_ops = b.scene()
+        self.ops = new_ops
+        dirty = self._force_draw or self.painter.old is not None or new_ops != prev_ops
+        self._force_draw = False
         for w in self.windows:
             if w is self.active:
-                w.area.queue_draw()
+                if dirty:
+                    w.area.queue_draw()
                 w.update_input()
                 w.set_keyboard('exclusive' if b.form and not self.form_picking else
                                'on_demand' if b.kb_hover else 'none')
             elif b.mode == 'held' or w.drew:
-                w.area.queue_draw()                 # carried across / one last clear
+                if dirty or w.drew:
+                    w.area.queue_draw()             # carried across / one last clear
         fps = b.fps()
         if self.painter.old is not None:
             fps = 60
-        interval = int(1000 / fps)
-        if self.timer is None or self.timer[1] != interval:
-            if self.timer:
-                GLib.source_remove(self.timer[0])
-            self.timer = (GLib.timeout_add(interval, self.on_timer), interval)
+        if fps >= 60 and self.active is not None:
+            self._clear_timer()
+            if self.tick is None or self.tick[0] is not self.active:
+                self._clear_tick()
+                self.tick = (self.active, self.active.add_tick_callback(self.on_tick))
+        else:
+            self._clear_tick()
+            interval = int(1000 / fps)
+            if self.timer is None or self.timer[1] != interval:
+                self._clear_timer()
+                self.timer = (GLib.timeout_add(interval, self.on_timer), interval)
         return False
+
+    def on_tick(self, win, _clock):
+        if self.tick is None or self.tick[0] is not win:
+            return GLib.SOURCE_REMOVE
+        self.frame()
+        return GLib.SOURCE_CONTINUE if (self.tick is not None and self.tick[0] is win) else GLib.SOURCE_REMOVE
 
     def on_timer(self):
         self.timer_fired = True
@@ -997,6 +1187,7 @@ class App(Gtk.Application):
                 self.painter.set_meta(meta)
             self.painter.set_palette(pal)
             self.painter.swap(surfaces, time.monotonic(), old_meta)
+            self._force_draw = True
             self.kick()
             return False
 
